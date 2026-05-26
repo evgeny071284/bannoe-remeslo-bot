@@ -4,11 +4,16 @@ import re
 import os
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.state import State, StatesGroup, default_state
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import (
+    Message, CallbackQuery, BotCommand,
+    InlineKeyboardMarkup, InlineKeyboardButton,
+    ReplyKeyboardMarkup, KeyboardButton,
+)
 
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -62,22 +67,23 @@ class Booking(StatesGroup):
 
 # ── Клавиатуры ───────────────────────────────────────────────────────────────
 
-def main_menu() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="💬 Цитата",      callback_data="quote"),
-            InlineKeyboardButton(text="😄 Шутка",       callback_data="joke"),
-            InlineKeyboardButton(text="💡 Совет",       callback_data="tip"),
-        ],
-        [
-            InlineKeyboardButton(text="📝 Мои заметки", callback_data="notes"),
-            InlineKeyboardButton(text="ℹ️ О бане",      callback_data="about"),
-            InlineKeyboardButton(text="❓ Помощь",       callback_data="help"),
-        ],
-        [
-            InlineKeyboardButton(text="📅 Записаться",  callback_data="book"),
-        ],
-    ])
+def reply_menu() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[
+            KeyboardButton(text="📅 Записаться"),
+            KeyboardButton(text="ℹ️ О бане"),
+            KeyboardButton(text="❓ Помощь"),
+        ]],
+        resize_keyboard=True,
+    )
+
+def kb_about() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="💬 Цитата",    callback_data="quote"),
+        InlineKeyboardButton(text="😄 Шутка",     callback_data="joke"),
+        InlineKeyboardButton(text="💡 Совет",     callback_data="tip"),
+        InlineKeyboardButton(text="📝 Заметки",   callback_data="notes"),
+    ]])
 
 def kb_program() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -106,12 +112,10 @@ def kb_health() -> InlineKeyboardMarkup:
     ])
 
 def kb_health_warning() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="✅ Да, продолжить", callback_data="book_warn:Да"),
-            InlineKeyboardButton(text="❌ Нет, отмена",    callback_data="book_warn:Нет"),
-        ],
-    ])
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Да, продолжить", callback_data="book_warn:Да"),
+        InlineKeyboardButton(text="❌ Нет, отмена",    callback_data="book_warn:Нет"),
+    ]])
 
 def kb_date() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -131,23 +135,28 @@ def kb_count() -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton(text="👤 1–2 чел.", callback_data="book_count:1–2"),
             InlineKeyboardButton(text="👥 3–4 чел.", callback_data="book_count:3–4"),
-            InlineKeyboardButton(text="👨‍👩‍👧‍👦 5+ чел.",  callback_data="book_count:5+"),
+            InlineKeyboardButton(text="👨‍👩‍👧‍👦 5+ чел.", callback_data="book_count:5+"),
         ],
         [InlineKeyboardButton(text="❌ Отмена", callback_data="book_cancel")],
     ])
 
+def kb_cancel_only() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="❌ Отмена", callback_data="book_cancel"),
+    ]])
+
 def kb_confirm() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="✅ Подтвердить", callback_data="book_confirm:yes"),
-            InlineKeyboardButton(text="❌ Отмена",       callback_data="book_confirm:no"),
-        ],
-    ])
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Подтвердить", callback_data="book_confirm:yes"),
+        InlineKeyboardButton(text="❌ Отмена",       callback_data="book_confirm:no"),
+    ]])
 
 
-async def send_confirm(target: Message, data: dict) -> None:
+# ── FSM helpers ───────────────────────────────────────────────────────────────
+
+def confirm_text(data: dict) -> str:
     health_str = "Без ограничений" if data["health"] == "Нет" else "Есть ограничения"
-    text = (
+    return (
         "📋 <b>Проверьте данные записи:</b>\n\n"
         f"🔥 Программа: <b>{data['program']}</b>\n"
         f"🧖 Опыт: <b>{data['experience']}</b>\n"
@@ -157,47 +166,60 @@ async def send_confirm(target: Message, data: dict) -> None:
         f"📞 Телефон: <b>{data['phone']}</b>\n\n"
         "Всё верно?"
     )
-    await target.answer(text, reply_markup=kb_confirm(), parse_mode="HTML")
+
+async def edit_booking(state: FSMContext, text: str, kb: InlineKeyboardMarkup | None) -> None:
+    data = await state.get_data()
+    try:
+        await bot.edit_message_text(
+            chat_id=data["chat_id"],
+            message_id=data["msg_id"],
+            text=text,
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+    except TelegramBadRequest:
+        pass
+
+async def delete_msg(message: Message) -> None:
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
 
 
-# ── Команды (регистрируем до FSM-обработчиков, чтобы /команды работали в любом состоянии) ──
+# ── Команды (до FSM-обработчиков — работают в любом состоянии) ───────────────
 
 @dp.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
-    name = message.from_user.first_name
     await message.answer(
-        f"Привет, {name}! 🔥\n\n"
+        f"Привет, {message.from_user.first_name}! 🔥\n\n"
         "Я — бот банного комплекса «Банное ремесло».\n"
-        "Помогу записаться, расскажу о нас и поделюсь банными секретами.\n\n"
-        "Выбери что тебя интересует:",
-        reply_markup=main_menu()
+        "Помогу записаться, расскажу о нас и поделюсь банными секретами.",
+        reply_markup=reply_menu(),
     )
+
+@dp.message(Command("menu"))
+async def cmd_menu(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Выберите раздел:", reply_markup=reply_menu())
 
 @dp.message(Command("cancel"))
 async def cmd_cancel(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
         "❌ Запись отменена. Возвращайтесь, когда будете готовы!",
-        reply_markup=main_menu()
-    )
-
-@dp.message(Command("записаться"))
-async def cmd_book(message: Message, state: FSMContext):
-    await state.clear()
-    await state.set_state(Booking.program)
-    await message.answer(
-        "📅 <b>Записаться в Банное ремесло</b>\n\nВыберите программу парения:",
-        reply_markup=kb_program(),
-        parse_mode="HTML"
+        reply_markup=reply_menu(),
     )
 
 @dp.message(Command("help"))
 async def cmd_help(message: Message):
-    text = (
+    await message.answer(
         "📋 <b>Список команд:</b>\n\n"
         "/start — главное меню\n"
+        "/menu — показать меню\n"
         "/записаться — записаться в баню\n"
+        "/cancel — отменить текущую запись\n"
         "/help — список команд\n"
         "/about — о банном комплексе\n"
         "/quote — банная цитата\n"
@@ -205,11 +227,9 @@ async def cmd_help(message: Message):
         "/tip — полезный совет\n"
         "/note &lt;текст&gt; — сохранить заметку\n"
         "/notes — мои заметки\n"
-        "/clear — удалить все заметки\n"
-        "/cancel — отменить текущую запись\n\n"
-        "Или просто напиши что-нибудь — я отвечу 😊"
+        "/clear — удалить все заметки",
+        parse_mode="HTML",
     )
-    await message.answer(text, parse_mode="HTML")
 
 @dp.message(Command("about"))
 async def cmd_about(message: Message):
@@ -218,9 +238,9 @@ async def cmd_about(message: Message):
         "Русская баня в традициях предков.\n"
         "Берёзовые и дубовые веники, купель, ароматный пар.\n\n"
         "📍 Тюмень\n"
-        "🌐 bannoe-remeslo.netlify.app\n\n"
-        "Для записи — просто напишите нам!",
-        parse_mode="HTML"
+        "🌐 bannoe-remeslo.netlify.app",
+        reply_markup=kb_about(),
+        parse_mode="HTML",
     )
 
 @dp.message(Command("quote"))
@@ -242,225 +262,62 @@ async def cmd_note(message: Message):
         await message.answer("Напиши текст после команды. Например:\n/note хочу парение с мёдом в субботу")
         return
     uid = message.from_user.id
-    if uid not in user_notes:
-        user_notes[uid] = []
-    user_notes[uid].append(text)
+    user_notes.setdefault(uid, []).append(text)
     await message.answer(f"✅ Заметка сохранена:\n«{text}»")
 
 @dp.message(Command("notes"))
 async def cmd_notes(message: Message):
-    uid = message.from_user.id
-    notes = user_notes.get(uid, [])
+    notes = user_notes.get(message.from_user.id, [])
     if not notes:
         await message.answer("У тебя пока нет заметок.\nДобавь через /note <текст>")
         return
-    text = "📝 <b>Твои заметки:</b>\n\n"
-    for i, note in enumerate(notes, 1):
-        text += f"{i}. {note}\n"
-    await message.answer(text, parse_mode="HTML")
+    lines = "\n".join(f"{i}. {n}" for i, n in enumerate(notes, 1))
+    await message.answer(f"📝 <b>Твои заметки:</b>\n\n{lines}", parse_mode="HTML")
 
 @dp.message(Command("clear"))
 async def cmd_clear(message: Message):
-    uid = message.from_user.id
-    user_notes[uid] = []
+    user_notes[message.from_user.id] = []
     await message.answer("🗑️ Все заметки удалены.")
 
-
-# ── FSM: кнопка «Отмена» в клавиатурах записи ────────────────────────────────
-
-@dp.callback_query(F.data == "book_cancel")
-async def cb_book_cancel(callback: CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.message.answer("❌ Запись отменена.", reply_markup=main_menu())
-    await callback.answer()
+@dp.message(Command("записаться"))
+async def cmd_book_cmd(message: Message, state: FSMContext):
+    await _start_booking(message, state)
 
 
-# ── FSM: запуск из главного меню ──────────────────────────────────────────────
+# ── Reply-кнопки ─────────────────────────────────────────────────────────────
 
-@dp.callback_query(F.data == "book")
-async def cb_book(callback: CallbackQuery, state: FSMContext):
-    await state.clear()
-    await state.set_state(Booking.program)
-    await callback.message.answer(
-        "📅 <b>Записаться в Банное ремесло</b>\n\nВыберите программу парения:",
-        reply_markup=kb_program(),
-        parse_mode="HTML"
+@dp.message(StateFilter(default_state), F.text == "📅 Записаться")
+async def reply_book(message: Message, state: FSMContext):
+    await _start_booking(message, state)
+
+@dp.message(F.text == "ℹ️ О бане")
+async def reply_about(message: Message):
+    await message.answer(
+        "🏠 <b>Банное ремесло</b>\n\n"
+        "Русская баня в традициях предков.\n"
+        "Берёзовые и дубовые веники, купель, ароматный пар.\n\n"
+        "📍 Тюмень\n"
+        "🌐 bannoe-remeslo.netlify.app",
+        reply_markup=kb_about(),
+        parse_mode="HTML",
     )
-    await callback.answer()
 
-
-# ── FSM: шаг 1 — Программа ───────────────────────────────────────────────────
-
-@dp.callback_query(StateFilter(Booking.program), F.data.startswith("book_prog:"))
-async def booking_program(callback: CallbackQuery, state: FSMContext):
-    await state.update_data(program=callback.data.split(":", 1)[1])
-    await state.set_state(Booking.experience)
-    await callback.message.answer("Ваш опыт с баней?", reply_markup=kb_experience())
-    await callback.answer()
-
-@dp.message(StateFilter(Booking.program), F.text, ~F.text.startswith("/"))
-async def booking_program_guard(message: Message):
-    await message.answer("Нажмите одну из кнопок ↓", reply_markup=kb_program())
-
-
-# ── FSM: шаг 2 — Опыт ────────────────────────────────────────────────────────
-
-@dp.callback_query(StateFilter(Booking.experience), F.data.startswith("book_exp:"))
-async def booking_experience(callback: CallbackQuery, state: FSMContext):
-    await state.update_data(experience=callback.data.split(":", 1)[1])
-    await state.set_state(Booking.health)
-    await callback.message.answer("Есть ограничения по здоровью?", reply_markup=kb_health())
-    await callback.answer()
-
-@dp.message(StateFilter(Booking.experience), F.text, ~F.text.startswith("/"))
-async def booking_experience_guard(message: Message):
-    await message.answer("Нажмите одну из кнопок ↓", reply_markup=kb_experience())
-
-
-# ── FSM: шаг 3 — Здоровье ────────────────────────────────────────────────────
-
-@dp.callback_query(StateFilter(Booking.health), F.data.startswith("book_health:"))
-async def booking_health(callback: CallbackQuery, state: FSMContext):
-    health = callback.data.split(":", 1)[1]
-    await state.update_data(health=health)
-    if health == "Нет":
-        await state.set_state(Booking.date)
-        await callback.message.answer("Выберите дату:", reply_markup=kb_date())
-    else:
-        await state.set_state(Booking.health_warning)
-        await callback.message.answer(
-            "⚠️ Рекомендуем проконсультироваться с врачом.\n\nПродолжить запись?",
-            reply_markup=kb_health_warning()
-        )
-    await callback.answer()
-
-@dp.message(StateFilter(Booking.health), F.text, ~F.text.startswith("/"))
-async def booking_health_guard(message: Message):
-    await message.answer("Нажмите одну из кнопок ↓", reply_markup=kb_health())
-
-
-# ── FSM: шаг 3б — Предупреждение о здоровье ──────────────────────────────────
-
-@dp.callback_query(StateFilter(Booking.health_warning), F.data.startswith("book_warn:"))
-async def booking_health_warning(callback: CallbackQuery, state: FSMContext):
-    if callback.data.split(":", 1)[1] == "Да":
-        await state.set_state(Booking.date)
-        await callback.message.answer("Выберите дату:", reply_markup=kb_date())
-    else:
-        await state.clear()
-        await callback.message.answer(
-            "❌ Запись отменена. Возвращайтесь, когда будете готовы!",
-            reply_markup=main_menu()
-        )
-    await callback.answer()
-
-@dp.message(StateFilter(Booking.health_warning), F.text, ~F.text.startswith("/"))
-async def booking_health_warning_guard(message: Message):
-    await message.answer("Нажмите одну из кнопок ↓", reply_markup=kb_health_warning())
-
-
-# ── FSM: шаг 4 — Дата ────────────────────────────────────────────────────────
-
-@dp.callback_query(StateFilter(Booking.date), F.data.startswith("book_date:"))
-async def booking_date(callback: CallbackQuery, state: FSMContext):
-    choice = callback.data.split(":", 1)[1]
-    if choice == "Другая":
-        await state.set_state(Booking.custom_date)
-        await callback.message.answer("Напишите удобную дату (например: 15 июня, пятница):")
-    else:
-        await state.update_data(date=choice)
-        await state.set_state(Booking.count)
-        await callback.message.answer("Сколько человек?", reply_markup=kb_count())
-    await callback.answer()
-
-@dp.message(StateFilter(Booking.date), F.text, ~F.text.startswith("/"))
-async def booking_date_guard(message: Message):
-    await message.answer("Нажмите одну из кнопок ↓", reply_markup=kb_date())
-
-
-# ── FSM: шаг 4б — Своя дата (свободный ввод) ─────────────────────────────────
-
-@dp.message(StateFilter(Booking.custom_date), F.text, ~F.text.startswith("/"))
-async def booking_custom_date(message: Message, state: FSMContext):
-    text = message.text.strip()
-    # Дата должна содержать число от 1 до 31
-    if not re.search(r'\b([1-9]|[12]\d|3[01])\b', text):
-        await message.answer(
-            "⚠️ Укажите конкретную дату с числом.\n\n"
-            "Например: <b>15 июня</b>, <b>20.07</b>, <b>3 августа, воскресенье</b>",
-            parse_mode="HTML"
-        )
-        return
-    await state.update_data(date=text)
-    await state.set_state(Booking.count)
-    await message.answer("Сколько человек?", reply_markup=kb_count())
-
-
-# ── FSM: шаг 5 — Количество ──────────────────────────────────────────────────
-
-@dp.callback_query(StateFilter(Booking.count), F.data.startswith("book_count:"))
-async def booking_count(callback: CallbackQuery, state: FSMContext):
-    await state.update_data(count=callback.data.split(":", 1)[1])
-    await state.set_state(Booking.phone)
-    await callback.message.answer("Ваш номер телефона:")
-    await callback.answer()
-
-@dp.message(StateFilter(Booking.count), F.text, ~F.text.startswith("/"))
-async def booking_count_guard(message: Message):
-    await message.answer("Нажмите одну из кнопок ↓", reply_markup=kb_count())
-
-
-# ── FSM: шаг 6 — Телефон (свободный ввод) ────────────────────────────────────
-
-@dp.message(StateFilter(Booking.phone), F.text, ~F.text.startswith("/"))
-async def booking_phone(message: Message, state: FSMContext):
-    digits = re.sub(r"[\s\-\(\)\+]", "", message.text.strip())
-    if not digits.isdigit() or len(digits) not in (10, 11):
-        await message.answer(
-            "⚠️ Введите корректный номер телефона.\n\n"
-            "Например: <b>+7 900 123-45-67</b> или <b>89001234567</b>",
-            parse_mode="HTML"
-        )
-        return
-    await state.update_data(phone=message.text.strip())
-    await state.set_state(Booking.confirm)
-    data = await state.get_data()
-    await send_confirm(message, data)
-
-
-# ── FSM: шаг 7 — Подтверждение ───────────────────────────────────────────────
-
-@dp.callback_query(StateFilter(Booking.confirm), F.data == "book_confirm:yes")
-async def booking_confirm_yes(callback: CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-    await state.clear()
-    health_str = "Без ограничений" if data["health"] == "Нет" else "Есть ограничения"
-    print(
-        f"Новая запись: программа={data['program']}, опыт={data['experience']}, "
-        f"здоровье={health_str}, дата={data['date']}, "
-        f"кол-во={data['count']}, телефон={data['phone']}"
+@dp.message(F.text == "❓ Помощь")
+async def reply_help(message: Message):
+    await message.answer(
+        "📋 <b>Список команд:</b>\n\n"
+        "/start — главное меню\n"
+        "/menu — показать меню\n"
+        "/записаться — записаться в баню\n"
+        "/cancel — отменить текущую запись\n"
+        "/help — список команд\n"
+        "/about — о банном комплексе\n"
+        "/quote, /joke, /tip — цитата, шутка, совет",
+        parse_mode="HTML",
     )
-    await callback.message.answer(
-        "✅ Готово! Ждём вас в Банном ремесле! 🔥\n\n"
-        "Наш администратор свяжется с вами для подтверждения.",
-        reply_markup=main_menu()
-    )
-    await callback.answer()
-
-@dp.callback_query(StateFilter(Booking.confirm), F.data == "book_confirm:no")
-async def booking_confirm_no(callback: CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.message.answer("❌ Запись отменена.", reply_markup=main_menu())
-    await callback.answer()
-
-@dp.message(StateFilter(Booking.confirm), F.text, ~F.text.startswith("/"))
-async def booking_confirm_guard(message: Message, state: FSMContext):
-    data = await state.get_data()
-    await message.answer("Нажмите одну из кнопок ↓")
-    await send_confirm(message, data)
 
 
-# ── Callback-кнопки главного меню ────────────────────────────────────────────
+# ── Inline callbacks (контент) ────────────────────────────────────────────────
 
 @dp.callback_query(F.data == "quote")
 async def cb_quote(callback: CallbackQuery):
@@ -479,48 +336,299 @@ async def cb_tip(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "notes")
 async def cb_notes(callback: CallbackQuery):
-    uid = callback.from_user.id
-    notes = user_notes.get(uid, [])
+    notes = user_notes.get(callback.from_user.id, [])
     if not notes:
         await callback.message.answer("У тебя пока нет заметок.\nДобавь через /note <текст>")
     else:
-        text = "📝 <b>Твои заметки:</b>\n\n"
-        for i, note in enumerate(notes, 1):
-            text += f"{i}. {note}\n"
-        await callback.message.answer(text, parse_mode="HTML")
+        lines = "\n".join(f"{i}. {n}" for i, n in enumerate(notes, 1))
+        await callback.message.answer(f"📝 <b>Твои заметки:</b>\n\n{lines}", parse_mode="HTML")
     await callback.answer()
 
-@dp.callback_query(F.data == "about")
-async def cb_about(callback: CallbackQuery):
-    await callback.message.answer(
-        "🏠 <b>Банное ремесло</b>\n\n"
-        "Русская баня в традициях предков.\n"
-        "Берёзовые и дубовые веники, купель, ароматный пар.\n\n"
-        "📍 Тюмень\n"
-        "🌐 bannoe-remeslo.netlify.app\n\n"
-        "Для записи — просто напишите нам!",
-        parse_mode="HTML"
+
+# ── FSM: запуск ──────────────────────────────────────────────────────────────
+
+async def _start_booking(target: Message, state: FSMContext) -> None:
+    await state.clear()
+    await state.set_state(Booking.program)
+    msg = await target.answer(
+        "📅 <b>Запись в Банное ремесло</b>\n\n"
+        "<b>Шаг 1 из 7 — Программа парения</b>\n\n"
+        "Выберите программу:",
+        reply_markup=kb_program(),
+        parse_mode="HTML",
+    )
+    await state.update_data(msg_id=msg.message_id, chat_id=msg.chat.id)
+
+
+# ── FSM: кнопка «Отмена» ─────────────────────────────────────────────────────
+
+@dp.callback_query(F.data == "book_cancel")
+async def cb_book_cancel(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text("❌ Запись отменена.")
+    await callback.message.answer("Выберите раздел:", reply_markup=reply_menu())
+    await callback.answer()
+
+
+# ── FSM: шаг 1 — Программа ───────────────────────────────────────────────────
+
+@dp.callback_query(StateFilter(Booking.program), F.data.startswith("book_prog:"))
+async def booking_program(callback: CallbackQuery, state: FSMContext):
+    await state.update_data(program=callback.data.split(":", 1)[1])
+    await state.set_state(Booking.experience)
+    await callback.message.edit_text(
+        "📅 <b>Запись в Банное ремесло</b>\n\n"
+        "<b>Шаг 2 из 7 — Опыт с баней</b>\n\n"
+        "Ваш опыт с баней?",
+        reply_markup=kb_experience(),
+        parse_mode="HTML",
     )
     await callback.answer()
 
-@dp.callback_query(F.data == "help")
-async def cb_help(callback: CallbackQuery):
-    text = (
-        "📋 <b>Список команд:</b>\n\n"
-        "/start — главное меню\n"
-        "/записаться — записаться в баню\n"
-        "/help — список команд\n"
-        "/about — о банном комплексе\n"
-        "/quote — банная цитата\n"
-        "/joke — банная шутка\n"
-        "/tip — полезный совет\n"
-        "/note &lt;текст&gt; — сохранить заметку\n"
-        "/notes — мои заметки\n"
-        "/clear — удалить все заметки\n"
-        "/cancel — отменить текущую запись"
+@dp.message(StateFilter(Booking.program), F.text, ~F.text.startswith("/"))
+async def booking_program_guard(message: Message, state: FSMContext):
+    await delete_msg(message)
+    await edit_booking(state,
+        "📅 <b>Запись в Банное ремесло</b>\n\n"
+        "<b>Шаг 1 из 7 — Программа парения</b>\n\n"
+        "⚠️ Нажмите одну из кнопок:\n\nВыберите программу:",
+        kb_program(),
     )
-    await callback.message.answer(text, parse_mode="HTML")
+
+
+# ── FSM: шаг 2 — Опыт ────────────────────────────────────────────────────────
+
+@dp.callback_query(StateFilter(Booking.experience), F.data.startswith("book_exp:"))
+async def booking_experience(callback: CallbackQuery, state: FSMContext):
+    await state.update_data(experience=callback.data.split(":", 1)[1])
+    await state.set_state(Booking.health)
+    await callback.message.edit_text(
+        "📅 <b>Запись в Банное ремесло</b>\n\n"
+        "<b>Шаг 3 из 7 — Здоровье</b>\n\n"
+        "Есть ограничения по здоровью?",
+        reply_markup=kb_health(),
+        parse_mode="HTML",
+    )
     await callback.answer()
+
+@dp.message(StateFilter(Booking.experience), F.text, ~F.text.startswith("/"))
+async def booking_experience_guard(message: Message, state: FSMContext):
+    await delete_msg(message)
+    await edit_booking(state,
+        "📅 <b>Запись в Банное ремесло</b>\n\n"
+        "<b>Шаг 2 из 7 — Опыт с баней</b>\n\n"
+        "⚠️ Нажмите одну из кнопок:\n\nВаш опыт с баней?",
+        kb_experience(),
+    )
+
+
+# ── FSM: шаг 3 — Здоровье ────────────────────────────────────────────────────
+
+@dp.callback_query(StateFilter(Booking.health), F.data.startswith("book_health:"))
+async def booking_health(callback: CallbackQuery, state: FSMContext):
+    health = callback.data.split(":", 1)[1]
+    await state.update_data(health=health)
+    if health == "Нет":
+        await state.set_state(Booking.date)
+        await callback.message.edit_text(
+            "📅 <b>Запись в Банное ремесло</b>\n\n"
+            "<b>Шаг 4 из 7 — Дата</b>\n\n"
+            "Выберите дату:",
+            reply_markup=kb_date(),
+            parse_mode="HTML",
+        )
+    else:
+        await state.set_state(Booking.health_warning)
+        await callback.message.edit_text(
+            "📅 <b>Запись в Банное ремесло</b>\n\n"
+            "⚠️ Рекомендуем проконсультироваться с врачом.\n\n"
+            "Продолжить запись?",
+            reply_markup=kb_health_warning(),
+            parse_mode="HTML",
+        )
+    await callback.answer()
+
+@dp.message(StateFilter(Booking.health), F.text, ~F.text.startswith("/"))
+async def booking_health_guard(message: Message, state: FSMContext):
+    await delete_msg(message)
+    await edit_booking(state,
+        "📅 <b>Запись в Банное ремесло</b>\n\n"
+        "<b>Шаг 3 из 7 — Здоровье</b>\n\n"
+        "⚠️ Нажмите одну из кнопок:\n\nЕсть ограничения по здоровью?",
+        kb_health(),
+    )
+
+
+# ── FSM: шаг 3б — Предупреждение ─────────────────────────────────────────────
+
+@dp.callback_query(StateFilter(Booking.health_warning), F.data.startswith("book_warn:"))
+async def booking_health_warning(callback: CallbackQuery, state: FSMContext):
+    if callback.data.split(":", 1)[1] == "Да":
+        await state.set_state(Booking.date)
+        await callback.message.edit_text(
+            "📅 <b>Запись в Банное ремесло</b>\n\n"
+            "<b>Шаг 4 из 7 — Дата</b>\n\n"
+            "Выберите дату:",
+            reply_markup=kb_date(),
+            parse_mode="HTML",
+        )
+    else:
+        await state.clear()
+        await callback.message.edit_text("❌ Запись отменена. Возвращайтесь!")
+        await callback.message.answer("Выберите раздел:", reply_markup=reply_menu())
+    await callback.answer()
+
+@dp.message(StateFilter(Booking.health_warning), F.text, ~F.text.startswith("/"))
+async def booking_health_warning_guard(message: Message, state: FSMContext):
+    await delete_msg(message)
+    await edit_booking(state,
+        "📅 <b>Запись в Банное ремесло</b>\n\n"
+        "⚠️ Рекомендуем проконсультироваться с врачом.\n\n"
+        "⚠️ Нажмите одну из кнопок:\n\nПродолжить запись?",
+        kb_health_warning(),
+    )
+
+
+# ── FSM: шаг 4 — Дата ────────────────────────────────────────────────────────
+
+@dp.callback_query(StateFilter(Booking.date), F.data.startswith("book_date:"))
+async def booking_date(callback: CallbackQuery, state: FSMContext):
+    choice = callback.data.split(":", 1)[1]
+    if choice == "Другая":
+        await state.set_state(Booking.custom_date)
+        await callback.message.edit_text(
+            "📅 <b>Запись в Банное ремесло</b>\n\n"
+            "<b>Шаг 4 из 7 — Дата</b>\n\n"
+            "Напишите удобную дату (например: <b>15 июня</b>, <b>20.07</b>):",
+            reply_markup=kb_cancel_only(),
+            parse_mode="HTML",
+        )
+    else:
+        await state.update_data(date=choice)
+        await state.set_state(Booking.count)
+        await callback.message.edit_text(
+            "📅 <b>Запись в Банное ремесло</b>\n\n"
+            "<b>Шаг 5 из 7 — Количество гостей</b>\n\n"
+            "Сколько человек?",
+            reply_markup=kb_count(),
+            parse_mode="HTML",
+        )
+    await callback.answer()
+
+@dp.message(StateFilter(Booking.date), F.text, ~F.text.startswith("/"))
+async def booking_date_guard(message: Message, state: FSMContext):
+    await delete_msg(message)
+    await edit_booking(state,
+        "📅 <b>Запись в Банное ремесло</b>\n\n"
+        "<b>Шаг 4 из 7 — Дата</b>\n\n"
+        "⚠️ Нажмите одну из кнопок:\n\nВыберите дату:",
+        kb_date(),
+    )
+
+
+# ── FSM: шаг 4б — Своя дата ──────────────────────────────────────────────────
+
+@dp.message(StateFilter(Booking.custom_date), F.text, ~F.text.startswith("/"))
+async def booking_custom_date(message: Message, state: FSMContext):
+    text = message.text.strip()
+    await delete_msg(message)
+    if not re.search(r'\b([1-9]|[12]\d|3[01])\b', text):
+        await edit_booking(state,
+            "📅 <b>Запись в Банное ремесло</b>\n\n"
+            "<b>Шаг 4 из 7 — Дата</b>\n\n"
+            "⚠️ Укажите конкретную дату с числом.\n"
+            "Например: <b>15 июня</b>, <b>20.07</b>, <b>3 августа</b>",
+            kb_cancel_only(),
+        )
+        return
+    await state.update_data(date=text)
+    await state.set_state(Booking.count)
+    await edit_booking(state,
+        "📅 <b>Запись в Банное ремесло</b>\n\n"
+        "<b>Шаг 5 из 7 — Количество гостей</b>\n\n"
+        "Сколько человек?",
+        kb_count(),
+    )
+
+
+# ── FSM: шаг 5 — Количество ──────────────────────────────────────────────────
+
+@dp.callback_query(StateFilter(Booking.count), F.data.startswith("book_count:"))
+async def booking_count(callback: CallbackQuery, state: FSMContext):
+    await state.update_data(count=callback.data.split(":", 1)[1])
+    await state.set_state(Booking.phone)
+    await callback.message.edit_text(
+        "📅 <b>Запись в Банное ремесло</b>\n\n"
+        "<b>Шаг 6 из 7 — Телефон</b>\n\n"
+        "Ваш номер телефона:",
+        reply_markup=kb_cancel_only(),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+@dp.message(StateFilter(Booking.count), F.text, ~F.text.startswith("/"))
+async def booking_count_guard(message: Message, state: FSMContext):
+    await delete_msg(message)
+    await edit_booking(state,
+        "📅 <b>Запись в Банное ремесло</b>\n\n"
+        "<b>Шаг 5 из 7 — Количество гостей</b>\n\n"
+        "⚠️ Нажмите одну из кнопок:\n\nСколько человек?",
+        kb_count(),
+    )
+
+
+# ── FSM: шаг 6 — Телефон ─────────────────────────────────────────────────────
+
+@dp.message(StateFilter(Booking.phone), F.text, ~F.text.startswith("/"))
+async def booking_phone(message: Message, state: FSMContext):
+    digits = re.sub(r"[\s\-\(\)\+]", "", message.text.strip())
+    await delete_msg(message)
+    if not digits.isdigit() or len(digits) not in (10, 11):
+        await edit_booking(state,
+            "📅 <b>Запись в Банное ремесло</b>\n\n"
+            "<b>Шаг 6 из 7 — Телефон</b>\n\n"
+            "⚠️ Введите корректный номер телефона.\n"
+            "Например: <b>+7 900 123-45-67</b> или <b>89001234567</b>",
+            kb_cancel_only(),
+        )
+        return
+    await state.update_data(phone=message.text.strip())
+    await state.set_state(Booking.confirm)
+    data = await state.get_data()
+    await edit_booking(state, confirm_text(data), kb_confirm())
+
+
+# ── FSM: шаг 7 — Подтверждение ───────────────────────────────────────────────
+
+@dp.callback_query(StateFilter(Booking.confirm), F.data == "book_confirm:yes")
+async def booking_confirm_yes(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await state.clear()
+    health_str = "Без ограничений" if data["health"] == "Нет" else "Есть ограничения"
+    print(
+        f"Новая запись: программа={data['program']}, опыт={data['experience']}, "
+        f"здоровье={health_str}, дата={data['date']}, "
+        f"кол-во={data['count']}, телефон={data['phone']}"
+    )
+    await callback.message.edit_text(
+        "✅ <b>Запись принята!</b>\n\n"
+        "Ждём вас в Банном ремесле! 🔥\n"
+        "Администратор свяжется с вами для подтверждения.",
+        parse_mode="HTML",
+    )
+    await callback.message.answer("Выберите раздел:", reply_markup=reply_menu())
+    await callback.answer()
+
+@dp.callback_query(StateFilter(Booking.confirm), F.data == "book_confirm:no")
+async def booking_confirm_no(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text("❌ Запись отменена.")
+    await callback.message.answer("Выберите раздел:", reply_markup=reply_menu())
+    await callback.answer()
+
+@dp.message(StateFilter(Booking.confirm), F.text, ~F.text.startswith("/"))
+async def booking_confirm_guard(message: Message, state: FSMContext):
+    await delete_msg(message)
 
 
 # ── Эхо ──────────────────────────────────────────────────────────────────────
@@ -528,14 +636,23 @@ async def cb_help(callback: CallbackQuery):
 @dp.message(F.text)
 async def echo(message: Message):
     await message.answer(
-        f"Ты написал: {message.text}\n\n"
-        "Если хочешь записаться — нажми /записаться или /start 😊"
+        "Используйте кнопки меню или команды.\n"
+        "Начните с /start 😊"
     )
 
 
 # ── Запуск ────────────────────────────────────────────────────────────────────
 
+async def set_commands() -> None:
+    await bot.set_my_commands([
+        BotCommand(command="start",  description="Главное меню"),
+        BotCommand(command="menu",   description="Показать меню"),
+        BotCommand(command="cancel", description="Отменить запись"),
+        BotCommand(command="help",   description="Список команд"),
+    ])
+
 async def main():
+    await set_commands()
     print("Бот «Банное ремесло» запущен...")
     await dp.start_polling(bot)
 
