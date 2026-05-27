@@ -15,6 +15,7 @@
 - aiogram 3.x
 - python-dotenv
 - sqlite3 (стандартная библиотека) — хранение заявок клиентов в `bot.db`
+- openai — клиент для ИИ-провайдеров с OpenAI-совместимым API (Cerebras, OpenRouter)
 - Заметки пользователей — по-прежнему в памяти (словарь `user_notes`)
 
 ## Правила
@@ -81,11 +82,12 @@ flowchart TD
 
 ```
 bannoe-remeslo-bot/
-├── bot.py          — точка входа: FSM, хэндлеры, запуск polling
-├── database.py     — работа с SQLite: init_db(), save_application()
-├── bot.db          — файл базы данных (в .gitignore)
-├── .env            — BOT_TOKEN (в .gitignore)
-└── requirements.txt
+├── bot.py            — точка входа: FSM, хэндлеры, запуск polling
+├── database.py       — работа с SQLite: init_db(), save_application()
+├── ai_client.py      — ИИ-слой: ask(), два провайдера с фоллбэком
+├── system_prompt.md  — системный промпт персонажа Иваныча
+├── bot.db            — файл базы данных (в .gitignore)
+└── .env              — BOT_TOKEN, CEREBRAS_API_KEY, OPENROUTER_API_KEY (в .gitignore)
 ```
 
 ### database.py
@@ -109,6 +111,33 @@ bannoe-remeslo-bot/
 | `visit_date` | TEXT | Дата визита |
 | `created_at` | TEXT | Время создания записи (datetime localtime) |
 
+## ИИ-слой
+
+Реализован в `ai_client.py`. Подключается только к свободному тексту — команды и кнопки ИИ не видят.
+
+**Маршрутизация:**
+- Команды (`/start`, `/help` и др.) и нажатия кнопок → обычные хэндлеры aiogram
+- Любой свободный текст вне FSM-сценария → `ask()` в `ai_client.py` → ответ Иваныча
+
+**Провайдеры (приоритет по порядку):**
+
+| # | Провайдер | Модель | Ключ в .env |
+|---|---|---|---|
+| 1 | Cerebras (основной) | `llama3.1-8b` | `CEREBRAS_API_KEY` |
+| 2 | OpenRouter (резервный) | `meta-llama/llama-3.3-70b-instruct:free` | `OPENROUTER_API_KEY` |
+
+**Логика фоллбэка:** если Cerebras вернул ошибку API (403, 429, таймаут и др.) — автоматически пробуем OpenRouter. Если оба упали — пользователь получает: «Не получилось ответить, попробуй через минуту».
+
+**Системный промпт** хранится в `system_prompt.md` и читается один раз при старте. Описывает персонажа Иваныча: характер, режим бани, научные факты, ограничения.
+
+**Логирование в консоль:**
+```
+[ai_reply] пришёл текст от 123456789: 'Как правильно париться?'
+[AI] → Cerebras: 'Как правильно париться?'
+[Cerebras] ✓ ответ получен
+[ai_reply] [Cerebras] готово, отправляю ответ
+```
+
 ## Архитектура
 
 # Схема бота «Банное ремесло»
@@ -126,7 +155,7 @@ flowchart TD
     Input -->|/note| NoteChk{"Текст после\nкоманды есть?"}
     Input -->|/notes| NotesChk{"Заметки\nесть?"}
     Input -->|/clear| Clear["🗑️ Все заметки удалены"]
-    Input -->|Любой текст| Echo["Эхо + подсказка /start"]
+    Input -->|Свободный текст| AI["🤖 ai_client.ask()"]
 
     NoteChk -->|Нет| NoteHint["Подсказка: /note ваш текст"]
     NoteChk -->|Да| NoteSave["✅ Сохранено в user_notes[uid]"]
@@ -151,4 +180,13 @@ flowchart TD
     Input -->|/записаться| FSM["📅 FSM-сценарий записи\n7 шагов"]
     FSM -->|Подтверждение| DB[("🗄️ SQLite · bot.db\ntable: applications")]
     DB -->|id заявки| Reply["✅ Записал! Номер заявки: id"]
+
+    subgraph AILayer["🤖 ИИ-слой · ai_client.py"]
+        Cerebras["Cerebras\nllama3.1-8b\n(основной)"]
+        OpenRouter["OpenRouter\nllama-3.3-70b-instruct:free\n(резерв)"]
+        Cerebras -->|ошибка| OpenRouter
+    end
+
+    AI --> AILayer
+    AILayer -->|ответ Иваныча| UserReply["💬 Ответ пользователю"]
 ```
