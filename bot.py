@@ -16,6 +16,7 @@ from aiogram.types import (
 )
 
 from database import init_db, save_application
+from ai_client import ask
 
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -640,14 +641,19 @@ async def booking_confirm_guard(message: Message, state: FSMContext):
     await delete_msg(message)
 
 
-# ── Эхо ──────────────────────────────────────────────────────────────────────
+# ── ИИ-ответ на свободный текст ──────────────────────────────────────────────
 
 @dp.message(F.text)
-async def echo(message: Message):
-    await message.answer(
-        "Используйте кнопки меню или команды.\n"
-        "Начните с /start 😊"
-    )
+async def ai_reply(message: Message):
+    thinking = await message.answer("Думаю...")
+    try:
+        answer, provider = await ask(message.text)
+        print(f"[{provider}] {message.from_user.id}: {message.text[:60]!r}")
+        await thinking.delete()
+        await message.answer(answer)
+    except RuntimeError:
+        await thinking.delete()
+        await message.answer("Не получилось ответить, попробуй через минуту.")
 
 
 # ── Запуск ────────────────────────────────────────────────────────────────────
