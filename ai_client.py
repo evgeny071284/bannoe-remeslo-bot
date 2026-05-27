@@ -5,8 +5,8 @@ from openai import AsyncOpenAI, APIConnectionError, APIStatusError, APITimeoutEr
 
 _SYSTEM_PROMPT = (Path(__file__).parent / "system_prompt.md").read_text(encoding="utf-8")
 
-_CEREBRAS_MODEL = "llama-3.3-70b"
-_OPENROUTER_MODEL = "deepseek/deepseek-chat-v3-0324:free"
+_CEREBRAS_MODEL = "llama3.1-8b"
+_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
 
 # Ленивая инициализация — ключи читаются после load_dotenv() в bot.py
 _cerebras: AsyncOpenAI | None = None
@@ -47,12 +47,24 @@ async def ask(text: str) -> tuple[str, str]:
     """Возвращает (ответ, провайдер). Поднимает RuntimeError если оба упали."""
     cerebras, openrouter = _clients()
 
+    print(f"[AI] → Cerebras: {text[:50]!r}")
     try:
-        return await _call(cerebras, _CEREBRAS_MODEL, text), "Cerebras"
-    except _API_ERRORS:
-        pass
+        result = await _call(cerebras, _CEREBRAS_MODEL, text)
+        print(f"[Cerebras] ✓ ответ получен")
+        return result, "Cerebras"
+    except _API_ERRORS as e:
+        print(f"[Cerebras] ✗ {type(e).__name__}: {e}")
+    except Exception as e:
+        print(f"[Cerebras] ✗ неожиданная ошибка {type(e).__name__}: {e}")
 
+    print(f"[AI] → OpenRouter (резерв)")
     try:
-        return await _call(openrouter, _OPENROUTER_MODEL, text), "OpenRouter"
-    except _API_ERRORS:
+        result = await _call(openrouter, _OPENROUTER_MODEL, text)
+        print(f"[OpenRouter] ✓ ответ получен")
+        return result, "OpenRouter"
+    except _API_ERRORS as e:
+        print(f"[OpenRouter] ✗ {type(e).__name__}: {e}")
+        raise RuntimeError("both providers failed")
+    except Exception as e:
+        print(f"[OpenRouter] ✗ неожиданная ошибка {type(e).__name__}: {e}")
         raise RuntimeError("both providers failed")

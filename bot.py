@@ -2,6 +2,8 @@ import asyncio
 import random
 import re
 import os
+import sys
+sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest
@@ -645,13 +647,20 @@ async def booking_confirm_guard(message: Message, state: FSMContext):
 
 @dp.message(F.text)
 async def ai_reply(message: Message):
+    import traceback
+    print(f"[ai_reply] пришёл текст от {message.from_user.id}: {message.text[:60]!r}")
     thinking = await message.answer("Думаю...")
     try:
         answer, provider = await ask(message.text)
-        print(f"[{provider}] {message.from_user.id}: {message.text[:60]!r}")
+        print(f"[ai_reply] [{provider}] готово, отправляю ответ")
         await thinking.delete()
         await message.answer(answer)
-    except RuntimeError:
+    except RuntimeError as e:
+        print(f"[ai_reply] оба провайдера упали: {e}")
+        await thinking.delete()
+        await message.answer("Не получилось ответить, попробуй через минуту.")
+    except Exception as e:
+        print(f"[ai_reply] неожиданная ошибка:\n{traceback.format_exc()}")
         await thinking.delete()
         await message.answer("Не получилось ответить, попробуй через минуту.")
 
