@@ -1,6 +1,9 @@
 # Секреты — никогда в Git
 .env
 
+# База данных
+*.db
+
 # Python
 __pycache__/
 *.py[cod]

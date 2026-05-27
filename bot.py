@@ -15,6 +15,8 @@ from aiogram.types import (
     ReplyKeyboardMarkup, KeyboardButton,
 )
 
+from database import init_db, save_application
+
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
@@ -604,14 +606,21 @@ async def booking_phone(message: Message, state: FSMContext):
 async def booking_confirm_yes(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     await state.clear()
-    health_str = "Без ограничений" if data["health"] == "Нет" else "Есть ограничения"
+    app_id = save_application(
+        user_id=callback.from_user.id,
+        user_name=callback.from_user.full_name,
+        phone=data["phone"],
+        service=data["program"],
+        experience=data["experience"],
+        guests=data["count"],
+        visit_date=data["date"],
+    )
     print(
-        f"Новая запись: программа={data['program']}, опыт={data['experience']}, "
-        f"здоровье={health_str}, дата={data['date']}, "
-        f"кол-во={data['count']}, телефон={data['phone']}"
+        f"Новая запись #{app_id}: программа={data['program']}, опыт={data['experience']}, "
+        f"дата={data['date']}, кол-во={data['count']}, телефон={data['phone']}"
     )
     await callback.message.edit_text(
-        "✅ <b>Запись принята!</b>\n\n"
+        f"✅ <b>Записал! Номер заявки: {app_id}</b>\n\n"
         "Ждём вас в Банном ремесле! 🔥\n"
         "Администратор свяжется с вами для подтверждения.",
         parse_mode="HTML",
@@ -652,6 +661,7 @@ async def set_commands() -> None:
     ])
 
 async def main():
+    init_db()
     await set_commands()
     print("Бот «Банное ремесло» запущен...")
     await dp.start_polling(bot)
