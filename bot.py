@@ -3,6 +3,7 @@ import random
 import re
 import os
 import sys
+from datetime import datetime, timedelta
 sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
@@ -17,14 +18,30 @@ from aiogram.types import (
     ReplyKeyboardMarkup, KeyboardButton,
 )
 
-from database import init_db, save_application
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from database import (
+    init_db, save_application, upsert_user, set_consent,
+    get_subscribers, deactivate_user,
+    add_notification, get_pending_notifications, mark_sent,
+)
 from ai_client import ask
 
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
+scheduler = AsyncIOScheduler()
+
+
+async def send_pending_notifications() -> None:
+    for nid, chat_id, text in get_pending_notifications():
+        try:
+            await bot.send_message(chat_id, text)
+        except Exception as e:
+            print(f"[scheduler] ошибка отправки chat_id={chat_id}: {e}")
+        mark_sent(nid)
 
 user_notes: dict[int, list[str]] = {}
 
@@ -81,6 +98,12 @@ def reply_menu() -> ReplyKeyboardMarkup:
         ]],
         resize_keyboard=True,
     )
+
+def kb_consent() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Да, согласен",  callback_data="consent:yes"),
+        InlineKeyboardButton(text="❌ Нет, спасибо", callback_data="consent:no"),
+    ]])
 
 def kb_about() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
@@ -197,11 +220,18 @@ async def delete_msg(message: Message) -> None:
 @dp.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
+    upsert_user(message.from_user.id, message.from_user.full_name)
     await message.answer(
         f"Привет, {message.from_user.first_name}! 🔥\n\n"
         "Я — бот банного комплекса «Банное ремесло».\n"
         "Помогу записаться, расскажу о нас и поделюсь банными секретами.",
         reply_markup=reply_menu(),
+    )
+    await message.answer(
+        "ℹ️ Этот бот собирает ваши данные (имя, телефон, дата записи) для оказания услуги.\n"
+        "Подробности — команда /privacy.\n\n"
+        "Хотите получать уведомления о новостях и акциях?",
+        reply_markup=kb_consent(),
     )
 
 @dp.message(Command("menu"))
@@ -216,6 +246,60 @@ async def cmd_cancel(message: Message, state: FSMContext):
         "❌ Запись отменена. Возвращайтесь, когда будете готовы!",
         reply_markup=reply_menu(),
     )
+
+@dp.callback_query(F.data.in_({"consent:yes", "consent:no"}))
+async def cb_consent(callback: CallbackQuery):
+    value = 1 if callback.data == "consent:yes" else 0
+    set_consent(callback.from_user.id, value)
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.answer("Спасибо, записал!")
+    await callback.message.answer("Спасибо, записал!")
+
+@dp.message(Command("privacy"))
+async def cmd_privacy(message: Message):
+    await message.answer(
+        "🔒 <b>Политика конфиденциальности</b>\n\n"
+        "<b>Какие данные мы собираем:</b>\n"
+        "• Имя (из вашего профиля Telegram)\n"
+        "• Номер телефона (при записи)\n"
+        "• Дата и параметры визита\n\n"
+        "<b>Зачем:</b> данные используются исключительно для обработки вашей заявки "
+        "и связи по вопросам записи.\n\n"
+        "<b>Рассылка:</b> с вашего согласия мы можем сообщать о новостях и акциях. "
+        "Отписаться можно в любой момент командой /unsubscribe.\n\n"
+        "<b>Контакт:</b> по вопросам — напишите нам напрямую через бот или свяжитесь "
+        "с администратором банного комплекса «Банное ремесло».",
+        parse_mode="HTML",
+    )
+
+@dp.message(Command("unsubscribe"))
+async def cmd_unsubscribe(message: Message):
+    set_consent(message.from_user.id, 0)
+    await message.answer("Вы отписались от рассылки. Заявки принимаются по-прежнему.")
+
+@dp.message(Command("broadcast"))
+async def cmd_broadcast(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("У вас нет доступа к этой команде.")
+        return
+    text = message.text.removeprefix("/broadcast").strip()
+    if not text:
+        await message.answer("Укажите текст: /broadcast <текст>")
+        return
+    subscribers = get_subscribers()
+    sent = blocked = 0
+    for chat_id in subscribers:
+        try:
+            await bot.send_message(chat_id, text)
+            sent += 1
+        except Exception:
+            deactivate_user(chat_id)
+            blocked += 1
+    await message.answer(f"Рассылка завершена.\nОтправлено: {sent}, заблокировано: {blocked}.")
+
+@dp.message(Command("myid"))
+async def cmd_myid(message: Message):
+    await message.answer(f"Ваш Telegram ID: `{message.from_user.id}`", parse_mode="Markdown")
 
 @dp.message(Command("help"))
 async def cmd_help(message: Message):
@@ -232,7 +316,9 @@ async def cmd_help(message: Message):
         "/tip — полезный совет\n"
         "/note &lt;текст&gt; — сохранить заметку\n"
         "/notes — мои заметки\n"
-        "/clear — удалить все заметки",
+        "/clear — удалить все заметки\n"
+        "/privacy — политика конфиденциальности\n"
+        "/unsubscribe — отписаться от рассылки",
         parse_mode="HTML",
     )
 
@@ -622,6 +708,11 @@ async def booking_confirm_yes(callback: CallbackQuery, state: FSMContext):
         f"Новая запись #{app_id}: программа={data['program']}, опыт={data['experience']}, "
         f"дата={data['date']}, кол-во={data['count']}, телефон={data['phone']}"
     )
+    add_notification(
+        chat_id=callback.from_user.id,
+        message="🔥 Напоминание: скоро ваша парная у нас! Ждём вас в Банном ремесле.",
+        send_at=datetime.now() + timedelta(minutes=2),
+    )
     await callback.message.edit_text(
         f"✅ <b>Записал! Номер заявки: {app_id}</b>\n\n"
         "Ждём вас в Банном ремесле! 🔥\n"
@@ -669,15 +760,19 @@ async def ai_reply(message: Message):
 
 async def set_commands() -> None:
     await bot.set_my_commands([
-        BotCommand(command="start",  description="Главное меню"),
-        BotCommand(command="menu",   description="Показать меню"),
-        BotCommand(command="cancel", description="Отменить запись"),
-        BotCommand(command="help",   description="Список команд"),
+        BotCommand(command="start",       description="Главное меню"),
+        BotCommand(command="menu",        description="Показать меню"),
+        BotCommand(command="cancel",      description="Отменить запись"),
+        BotCommand(command="help",        description="Список команд"),
+        BotCommand(command="privacy",     description="Политика конфиденциальности"),
+        BotCommand(command="unsubscribe", description="Отписаться от рассылки"),
     ])
 
 async def main():
     init_db()
     await set_commands()
+    scheduler.add_job(send_pending_notifications, "interval", minutes=1)
+    scheduler.start()
     print("Бот «Банное ремесло» запущен...")
     await dp.start_polling(bot)
 

@@ -16,10 +16,12 @@
 - python-dotenv
 - sqlite3 (стандартная библиотека) — хранение заявок клиентов в `bot.db`
 - openai — клиент для ИИ-провайдеров с OpenAI-совместимым API (Cerebras, OpenRouter)
+- apscheduler 3.x (`AsyncIOScheduler`) — планировщик отложенных уведомлений
 - Заметки пользователей — по-прежнему в памяти (словарь `user_notes`)
 
 ## Правила
 - Токен НИКОГДА не попадает в код — только через .env
+- `ADMIN_ID` (Telegram ID администратора) хранится в `.env` — используется для защиты команды `/broadcast`
 - В этом модуле только локальные коммиты, без push на GitHub
 - Все изменения вносить через Claude Code, не вручную
 
@@ -82,20 +84,27 @@ flowchart TD
 
 ```
 bannoe-remeslo-bot/
-├── bot.py            — точка входа: FSM, хэндлеры, запуск polling
-├── database.py       — работа с SQLite: init_db(), save_application()
+├── bot.py            — точка входа: FSM, хэндлеры, планировщик, запуск polling
+├── database.py       — работа с SQLite: все таблицы и функции
 ├── ai_client.py      — ИИ-слой: ask(), два провайдера с фоллбэком
 ├── system_prompt.md  — системный промпт персонажа Иваныча
 ├── bot.db            — файл базы данных (в .gitignore)
-└── .env              — BOT_TOKEN, CEREBRAS_API_KEY, OPENROUTER_API_KEY (в .gitignore)
+└── .env              — BOT_TOKEN, CEREBRAS_API_KEY, OPENROUTER_API_KEY, ADMIN_ID (в .gitignore)
 ```
 
 ### database.py
 
-Две публичные функции:
+Публичные функции:
 
-- `init_db()` — создаёт `bot.db` и таблицу `applications` если их нет. Вызывается один раз при старте бота в `main()`.
-- `save_application(user_id, user_name, phone, service, experience, guests, visit_date) -> int` — вставляет строку и возвращает `id` новой записи.
+- `init_db()` — создаёт `bot.db` и все три таблицы если их нет. Вызывается один раз при старте в `main()`.
+- `save_application(user_id, user_name, phone, service, experience, guests, visit_date) -> int` — вставляет заявку, возвращает `id`.
+- `upsert_user(chat_id, user_name)` — INSERT OR UPDATE в таблицу `users`. Вызывается при каждом `/start`.
+- `set_consent(chat_id, value)` — обновляет поле `consent` (0 или 1).
+- `get_subscribers() -> list[int]` — возвращает `chat_id` пользователей с `consent=1` и `is_active=1`.
+- `deactivate_user(chat_id)` — ставит `is_active=0` (вызывается если Telegram вернул ошибку при рассылке).
+- `add_notification(chat_id, message, send_at)` — добавляет отложенное уведомление.
+- `get_pending_notifications() -> list[tuple]` — возвращает `(id, chat_id, message)` где `sent=0` и `send_at <= сейчас`.
+- `mark_sent(id)` — помечает уведомление как отправленное.
 
 ### Таблица `applications`
 
@@ -110,6 +119,57 @@ bannoe-remeslo-bot/
 | `guests` | TEXT | Количество гостей (1–2 / 3–4 / 5+) |
 | `visit_date` | TEXT | Дата визита |
 | `created_at` | TEXT | Время создания записи (datetime localtime) |
+
+### Таблица `users`
+
+| Поле | Тип | Описание |
+|---|---|---|
+| `chat_id` | INTEGER PK | Telegram chat ID |
+| `user_name` | TEXT | Имя пользователя (full_name) |
+| `joined_at` | TEXT | Дата первого `/start` |
+| `is_active` | INTEGER | 1 — активен, 0 — заблокировал бота |
+| `consent` | INTEGER | 1 — согласен на рассылку, 0 — нет |
+
+### Таблица `scheduled_notifications`
+
+| Поле | Тип | Описание |
+|---|---|---|
+| `id` | INTEGER PK AUTOINCREMENT | ID уведомления |
+| `chat_id` | INTEGER | Кому отправить |
+| `message` | TEXT | Текст сообщения |
+| `send_at` | TEXT | Время отправки (`YYYY-MM-DD HH:MM:SS`) |
+| `sent` | INTEGER | 0 — ожидает, 1 — отправлено |
+
+## Система уведомлений и рассылок
+
+Пятый слой архитектуры. Реализован в `database.py` (таблицы и функции) и `bot.py` (планировщик, команды).
+
+### Сбор согласия при /start
+
+При каждом `/start` бот:
+1. Сохраняет/обновляет пользователя в таблице `users` через `upsert_user()`.
+2. Отправляет второе сообщение с информацией о сборе данных и inline-кнопками «Да, согласен» / «Нет, спасибо».
+3. По нажатию обновляет `consent` через `set_consent()`.
+
+### Команды
+
+| Команда | Доступ | Описание |
+|---|---|---|
+| `/privacy` | все | Текст политики конфиденциальности |
+| `/unsubscribe` | все | Устанавливает `consent=0`, подтверждает отписку |
+| `/broadcast <текст>` | только `ADMIN_ID` | Рассылает текст всем с `consent=1` и `is_active=1`; при ошибке Telegram ставит `is_active=0`; в конце отчёт «Отправлено: N, заблокировано: M» |
+| `/myid` | все | Возвращает Telegram ID пользователя _(временная, удалить после теста)_ |
+
+### Планировщик (apscheduler)
+
+`AsyncIOScheduler` стартует в `main()` вместе с polling. Каждую минуту выполняет `send_pending_notifications()`:
+- Читает `get_pending_notifications()` — строки где `sent=0` и `send_at <= сейчас`.
+- Отправляет каждое сообщение через `bot.send_message()`.
+- Помечает `mark_sent(id)` вне зависимости от результата (ошибки логируются).
+
+### Отложенные напоминания после записи
+
+После подтверждения заявки (FSM шаг 7) автоматически создаётся уведомление через `add_notification()`. В тестовом режиме — через **2 минуты** с текстом «Напоминание: скоро ваша парная у нас!». В продакшне заменить на «за день» и «за час» до визита.
 
 ## ИИ-слой
 
@@ -145,9 +205,10 @@ bannoe-remeslo-bot/
 ```mermaid
 flowchart TD
     User([👤 Пользователь]) --> Input{Тип ввода}
+    Admin([👤 Администратор]) -->|/broadcast текст| Broadcast["📢 Рассылка\n(только ADMIN_ID)"]
 
-    Input -->|/start| Start["🔥 Приветствие с именем"]
-    Input -->|/help| Help[📋 Список 9 команд]
+    Input -->|/start| Start["🔥 Приветствие + запрос согласия"]
+    Input -->|/help| Help[📋 Список команд]
     Input -->|/about| About["🏠 О комплексе · Тюмень"]
     Input -->|/quote| Quote["💬 Случайная цитата · 6 вар."]
     Input -->|/joke| Joke["😄 Случайная шутка · 6 вар."]
@@ -155,6 +216,9 @@ flowchart TD
     Input -->|/note| NoteChk{"Текст после\nкоманды есть?"}
     Input -->|/notes| NotesChk{"Заметки\nесть?"}
     Input -->|/clear| Clear["🗑️ Все заметки удалены"]
+    Input -->|/privacy| Privacy["🔒 Политика конфид."]
+    Input -->|/unsubscribe| Unsub["❌ consent=0"]
+    Input -->|/myid| MyId["🪪 Telegram ID\n(временная)"]
     Input -->|Свободный текст| AI["🤖 ai_client.ask()"]
 
     NoteChk -->|Нет| NoteHint["Подсказка: /note ваш текст"]
@@ -164,6 +228,8 @@ flowchart TD
     NotesChk -->|Да| ShowNotes["📝 Нумерованный список"]
 
     Start --> Menu
+    Start --> ConsentMsg["ℹ️ Сбор данных · /privacy\nДа, согласен / Нет, спасибо"]
+    ConsentMsg -->|ответ| UsersDB[("👥 SQLite · users\nchat_id, consent, is_active")]
 
     subgraph Menu["📱 Inline-меню 2×3"]
         BQ["💬 Цитата"] & BJ["😄 Шутка"] & BT["💡 Совет"]
@@ -178,8 +244,22 @@ flowchart TD
     BH -->|"callback: help"| Help
 
     Input -->|/записаться| FSM["📅 FSM-сценарий записи\n7 шагов"]
-    FSM -->|Подтверждение| DB[("🗄️ SQLite · bot.db\ntable: applications")]
-    DB -->|id заявки| Reply["✅ Записал! Номер заявки: id"]
+    FSM -->|Подтверждение| AppDB[("🗄️ SQLite · applications")]
+    AppDB -->|id заявки| Reply["✅ Записал! Номер заявки: id"]
+    FSM -->|+2 мин| NotifDB[("⏰ SQLite · scheduled_notifications\nsent=0")]
+
+    subgraph Scheduler["⏱️ APScheduler · каждую минуту"]
+        Job["send_pending_notifications()"]
+    end
+
+    NotifDB -->|pending| Scheduler
+    Scheduler -->|send_message| User
+    Scheduler -->|ошибка Telegram| UsersDB
+
+    Broadcast --> UsersDB
+    UsersDB -->|consent=1 is_active=1| BroadcastSend["📨 bot.send_message × N"]
+    BroadcastSend -->|ошибка| UsersDB
+    BroadcastSend -->|отчёт| Admin
 
     subgraph AILayer["🤖 ИИ-слой · ai_client.py"]
         Cerebras["Cerebras\nllama3.1-8b\n(основной)"]
